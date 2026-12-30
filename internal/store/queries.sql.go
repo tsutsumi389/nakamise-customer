@@ -7,6 +7,7 @@ package store
 
 import (
 	"context"
+	"time"
 )
 
 const clearDefault = `-- name: ClearDefault :exec
@@ -29,6 +30,17 @@ func (q *Queries) CountAddresses(ctx context.Context, member string) (int64, err
 	return count, err
 }
 
+const countFavorites = `-- name: CountFavorites :one
+SELECT count(*) FROM favorites WHERE member = $1
+`
+
+func (q *Queries) CountFavorites(ctx context.Context, member string) (int64, error) {
+	row := q.db.QueryRow(ctx, countFavorites, member)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const deleteAddress = `-- name: DeleteAddress :exec
 DELETE FROM addresses WHERE member = $1 AND id = $2
 `
@@ -40,6 +52,20 @@ type DeleteAddressParams struct {
 
 func (q *Queries) DeleteAddress(ctx context.Context, arg DeleteAddressParams) error {
 	_, err := q.db.Exec(ctx, deleteAddress, arg.Member, arg.ID)
+	return err
+}
+
+const deleteFavorite = `-- name: DeleteFavorite :exec
+DELETE FROM favorites WHERE member = $1 AND product_id = $2
+`
+
+type DeleteFavoriteParams struct {
+	Member    string
+	ProductID string
+}
+
+func (q *Queries) DeleteFavorite(ctx context.Context, arg DeleteFavoriteParams) error {
+	_, err := q.db.Exec(ctx, deleteFavorite, arg.Member, arg.ProductID)
 	return err
 }
 
@@ -82,6 +108,22 @@ func (q *Queries) FindByKey(ctx context.Context, arg FindByKeyParams) (Address, 
 		&i.UpdatedAt,
 	)
 	return i, err
+}
+
+const hasFavorite = `-- name: HasFavorite :one
+SELECT EXISTS (SELECT FROM favorites WHERE member = $1 AND product_id = $2)
+`
+
+type HasFavoriteParams struct {
+	Member    string
+	ProductID string
+}
+
+func (q *Queries) HasFavorite(ctx context.Context, arg HasFavoriteParams) (bool, error) {
+	row := q.db.QueryRow(ctx, hasFavorite, arg.Member, arg.ProductID)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
 }
 
 const insertAddress = `-- name: InsertAddress :one
@@ -133,6 +175,21 @@ func (q *Queries) InsertAddress(ctx context.Context, arg InsertAddressParams) (A
 	return i, err
 }
 
+const insertFavorite = `-- name: InsertFavorite :exec
+INSERT INTO favorites (member, product_id, price_yen) VALUES ($1, $2, $3)
+`
+
+type InsertFavoriteParams struct {
+	Member    string
+	ProductID string
+	PriceYen  int64
+}
+
+func (q *Queries) InsertFavorite(ctx context.Context, arg InsertFavoriteParams) error {
+	_, err := q.db.Exec(ctx, insertFavorite, arg.Member, arg.ProductID, arg.PriceYen)
+	return err
+}
+
 const listAddresses = `-- name: ListAddresses :many
 SELECT id, member, idempotency_key, recipient_name, postal_code, prefecture, address_line1, address_line2, phone_number, is_default, created_at, updated_at FROM addresses WHERE member = $1 ORDER BY is_default DESC, id DESC
 `
@@ -170,15 +227,146 @@ func (q *Queries) ListAddresses(ctx context.Context, member string) ([]Address, 
 	return items, nil
 }
 
+const listFavorites = `-- name: ListFavorites :many
+SELECT f.product_id, f.added_at, p.shop_id, s.name AS shop_name, p.name, p.image_url, p.min_price_yen, p.max_price_yen,
+    (p.published AND p.min_price_yen > 0 AND s.active)::boolean AS available,
+    EXISTS (SELECT FROM skus k JOIN stocks t ON t.sku_id = k.id WHERE k.product_id = p.id AND k.active AND t.available > 0) AS in_stock
+FROM favorites f JOIN products p ON p.id = f.product_id JOIN shops s ON s.shop_id = p.shop_id
+WHERE f.member = $1 ORDER BY f.added_at DESC, f.product_id
+`
+
+type ListFavoritesRow struct {
+	ProductID   string
+	AddedAt     time.Time
+	ShopID      string
+	ShopName    string
+	Name        string
+	ImageUrl    string
+	MinPriceYen int64
+	MaxPriceYen int64
+	Available   bool
+	InStock     bool
+}
+
+func (q *Queries) ListFavorites(ctx context.Context, member string) ([]ListFavoritesRow, error) {
+	rows, err := q.db.Query(ctx, listFavorites, member)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListFavoritesRow
+	for rows.Next() {
+		var i ListFavoritesRow
+		if err := rows.Scan(
+			&i.ProductID,
+			&i.AddedAt,
+			&i.ShopID,
+			&i.ShopName,
+			&i.Name,
+			&i.ImageUrl,
+			&i.MinPriceYen,
+			&i.MaxPriceYen,
+			&i.Available,
+			&i.InStock,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const lockMember = `-- name: LockMember :exec
 
 SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))
 `
 
-// どの問い合わせも member で絞る。
-// 1人の住所帳の変更を1つずつ行い、件数といつもの届け先が崩れるのを防ぐ。
+// 住所帳とお気に入りの問い合わせは、どれも member で絞る。知らせを作るときだけ、商品で絞る。
+// 1人の住所帳とお気に入りの変更を1つずつ行い、件数といつもの届け先が崩れるのを防ぐ。
 func (q *Queries) LockMember(ctx context.Context, member string) error {
 	_, err := q.db.Exec(ctx, lockMember, member)
+	return err
+}
+
+const lockProductPrice = `-- name: LockProductPrice :one
+SELECT p.min_price_yen FROM products p JOIN shops s ON s.shop_id = p.shop_id AND s.active
+WHERE p.id = $1 AND p.published AND p.min_price_yen > 0 FOR SHARE OF p
+`
+
+// 価格が変わる途中の古い価格を覚えないように、商品を占有して読む。
+func (q *Queries) LockProductPrice(ctx context.Context, id string) (int64, error) {
+	row := q.db.QueryRow(ctx, lockProductPrice, id)
+	var min_price_yen int64
+	err := row.Scan(&min_price_yen)
+	return min_price_yen, err
+}
+
+const lockStock = `-- name: LockStock :one
+SELECT sku_id, available, revision, sold_out_at FROM stocks WHERE sku_id = $1 FOR UPDATE
+`
+
+func (q *Queries) LockStock(ctx context.Context, skuID string) (Stock, error) {
+	row := q.db.QueryRow(ctx, lockStock, skuID)
+	var i Stock
+	err := row.Scan(
+		&i.SkuID,
+		&i.Available,
+		&i.Revision,
+		&i.SoldOutAt,
+	)
+	return i, err
+}
+
+const saveProduct = `-- name: SaveProduct :execrows
+INSERT INTO products (id, shop_id, revision, published, name, image_url, min_price_yen, max_price_yen) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+ON CONFLICT (id) DO UPDATE SET revision = excluded.revision, published = excluded.published, name = excluded.name,
+    image_url = excluded.image_url, min_price_yen = excluded.min_price_yen, max_price_yen = excluded.max_price_yen
+WHERE products.revision < excluded.revision
+`
+
+type SaveProductParams struct {
+	ID          string
+	ShopID      string
+	Revision    int64
+	Published   bool
+	Name        string
+	ImageUrl    string
+	MinPriceYen int64
+	MaxPriceYen int64
+}
+
+func (q *Queries) SaveProduct(ctx context.Context, arg SaveProductParams) (int64, error) {
+	result, err := q.db.Exec(ctx, saveProduct,
+		arg.ID,
+		arg.ShopID,
+		arg.Revision,
+		arg.Published,
+		arg.Name,
+		arg.ImageUrl,
+		arg.MinPriceYen,
+		arg.MaxPriceYen,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const saveSku = `-- name: SaveSku :exec
+INSERT INTO skus (id, product_id, active) VALUES ($1, $2, $3) ON CONFLICT (id) DO UPDATE SET active = excluded.active
+`
+
+type SaveSkuParams struct {
+	ID        string
+	ProductID string
+	Active    bool
+}
+
+func (q *Queries) SaveSku(ctx context.Context, arg SaveSkuParams) error {
+	_, err := q.db.Exec(ctx, saveSku, arg.ID, arg.ProductID, arg.Active)
 	return err
 }
 
@@ -197,6 +385,169 @@ func (q *Queries) SetDefault(ctx context.Context, arg SetDefaultParams) (int64, 
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const setShopActive = `-- name: SetShopActive :exec
+INSERT INTO shops (shop_id, active, revision) VALUES ($1, $2, $3)
+ON CONFLICT (shop_id) DO UPDATE SET active = excluded.active, revision = excluded.revision WHERE shops.revision < excluded.revision
+`
+
+type SetShopActiveParams struct {
+	ShopID   string
+	Active   bool
+	Revision int64
+}
+
+func (q *Queries) SetShopActive(ctx context.Context, arg SetShopActiveParams) error {
+	_, err := q.db.Exec(ctx, setShopActive, arg.ShopID, arg.Active, arg.Revision)
+	return err
+}
+
+const setShopName = `-- name: SetShopName :exec
+INSERT INTO shops (shop_id, name, name_revision) VALUES ($1, $2, $3)
+ON CONFLICT (shop_id) DO UPDATE SET name = excluded.name, name_revision = excluded.name_revision WHERE shops.name_revision < excluded.name_revision
+`
+
+type SetShopNameParams struct {
+	ShopID       string
+	Name         string
+	NameRevision int64
+}
+
+func (q *Queries) SetShopName(ctx context.Context, arg SetShopNameParams) error {
+	_, err := q.db.Exec(ctx, setShopName, arg.ShopID, arg.Name, arg.NameRevision)
+	return err
+}
+
+const setStock = `-- name: SetStock :execrows
+INSERT INTO stocks AS s (sku_id, available, revision, sold_out_at)
+VALUES ($1, $2::bigint, $3, CASE WHEN $2::bigint <= 0 THEN $4::timestamptz END)
+ON CONFLICT (sku_id) DO UPDATE SET available = excluded.available, revision = excluded.revision,
+    sold_out_at = CASE WHEN excluded.available <= 0 AND s.available > 0 THEN excluded.sold_out_at ELSE s.sold_out_at END
+WHERE s.revision < excluded.revision
+`
+
+type SetStockParams struct {
+	SkuID      string
+	Available  int64
+	Revision   int64
+	OccurredAt time.Time
+}
+
+// 売り切れの間に届いた知らせでは、売り切れた時刻を変えない。
+func (q *Queries) SetStock(ctx context.Context, arg SetStockParams) (int64, error) {
+	result, err := q.db.Exec(ctx, setStock,
+		arg.SkuID,
+		arg.Available,
+		arg.Revision,
+		arg.OccurredAt,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const startNotice = `-- name: StartNotice :exec
+DELETE FROM notice_optouts WHERE member = $1
+`
+
+func (q *Queries) StartNotice(ctx context.Context, member string) error {
+	_, err := q.db.Exec(ctx, startNotice, member)
+	return err
+}
+
+const stopNotice = `-- name: StopNotice :exec
+INSERT INTO notice_optouts (member) VALUES ($1) ON CONFLICT DO NOTHING
+`
+
+func (q *Queries) StopNotice(ctx context.Context, member string) error {
+	_, err := q.db.Exec(ctx, stopNotice, member)
+	return err
+}
+
+const takePriceDrops = `-- name: TakePriceDrops :many
+WITH dropped AS (
+    SELECT f.member, f.product_id, f.price_yen FROM favorites f
+    JOIN products p ON p.id = f.product_id AND p.published JOIN shops s ON s.shop_id = p.shop_id AND s.active
+    WHERE f.product_id = $1 AND f.price_yen > $2::bigint FOR UPDATE OF f
+)
+UPDATE favorites f SET price_yen = $2::bigint FROM dropped d WHERE f.member = d.member AND f.product_id = d.product_id
+RETURNING f.member, d.price_yen AS old_price_yen, NOT EXISTS (SELECT FROM notice_optouts o WHERE o.member = f.member) AS notice
+`
+
+type TakePriceDropsParams struct {
+	ProductID   string
+	NewPriceYen int64
+}
+
+type TakePriceDropsRow struct {
+	Member      string
+	OldPriceYen int64
+	Notice      bool
+}
+
+// 知らせる会員を返し、値下げの元の価格を新しい価格に書き換える。知らせを受け取らない会員も、価格は書き換える。
+func (q *Queries) TakePriceDrops(ctx context.Context, arg TakePriceDropsParams) ([]TakePriceDropsRow, error) {
+	rows, err := q.db.Query(ctx, takePriceDrops, arg.ProductID, arg.NewPriceYen)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []TakePriceDropsRow
+	for rows.Next() {
+		var i TakePriceDropsRow
+		if err := rows.Scan(&i.Member, &i.OldPriceYen, &i.Notice); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const takeRestocks = `-- name: TakeRestocks :many
+UPDATE favorites f SET restocked_at = $1::timestamptz
+FROM skus k JOIN products p ON p.id = k.product_id AND p.published JOIN shops s ON s.shop_id = p.shop_id AND s.active
+WHERE k.id = $2 AND k.active AND f.product_id = p.id AND f.added_at <= $1
+    AND (f.restocked_at IS NULL OR f.restocked_at <= $3::timestamptz)
+    AND NOT EXISTS (SELECT FROM notice_optouts o WHERE o.member = f.member)
+RETURNING f.member, f.product_id, p.shop_id
+`
+
+type TakeRestocksParams struct {
+	OccurredAt     time.Time
+	SkuID          string
+	NotifiedBefore time.Time
+}
+
+type TakeRestocksRow struct {
+	Member    string
+	ProductID string
+	ShopID    string
+}
+
+// 知らせる会員を返す。同じ商品の再入荷は、notified_before より後に知らせた会員には知らせない。
+func (q *Queries) TakeRestocks(ctx context.Context, arg TakeRestocksParams) ([]TakeRestocksRow, error) {
+	rows, err := q.db.Query(ctx, takeRestocks, arg.OccurredAt, arg.SkuID, arg.NotifiedBefore)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []TakeRestocksRow
+	for rows.Next() {
+		var i TakeRestocksRow
+		if err := rows.Scan(&i.Member, &i.ProductID, &i.ShopID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const updateAddress = `-- name: UpdateAddress :one
@@ -242,4 +593,15 @@ func (q *Queries) UpdateAddress(ctx context.Context, arg UpdateAddressParams) (A
 		&i.UpdatedAt,
 	)
 	return i, err
+}
+
+const wantsNotice = `-- name: WantsNotice :one
+SELECT NOT EXISTS (SELECT FROM notice_optouts WHERE member = $1)
+`
+
+func (q *Queries) WantsNotice(ctx context.Context, member string) (bool, error) {
+	row := q.db.QueryRow(ctx, wantsNotice, member)
+	var not_exists bool
+	err := row.Scan(&not_exists)
+	return not_exists, err
 }
