@@ -18,6 +18,8 @@ go test -race -run TestAddressBook ./cmd/server  # 1つだけ試す
 ## コードの場所
 
 - `internal/address`: 住所帳のAPIの受付（`rpc.go`）と業務の決まり（`rules.go`）。
+- `internal/favorite`: お気に入りのAPI（`rpc.go`）と、商品、店舗、在庫のイベントの受信（`events.go`）。
+- `internal/member`: 会員だけが使えることの確認。
 - `internal/store`: sqlc が作るDBの読み書き。
 - `cmd/server/main.go`: 組み立て。
 

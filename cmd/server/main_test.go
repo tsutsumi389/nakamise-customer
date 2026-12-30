@@ -5,10 +5,12 @@ import (
 	"net/http"
 	"sync"
 	"testing"
+	"time"
 
 	"connectrpc.com/connect"
 	customerv1 "github.com/tsutsumi389/nakamise-contracts/gen/go/nakamise/customer/v1"
 	"github.com/tsutsumi389/nakamise-contracts/gen/go/nakamise/customer/v1/customerv1connect"
+	"github.com/tsutsumi389/nakamise-service-kit/app"
 	"github.com/tsutsumi389/nakamise-service-kit/authn"
 	"github.com/tsutsumi389/nakamise-service-kit/testkit"
 
@@ -17,12 +19,13 @@ import (
 
 type env struct {
 	*testing.T
+	app *app.App
 	url string
 }
 
 func start(t *testing.T) env {
-	_, url := testkit.Serve(t, db.Migrations(), setup)
-	return env{t, url}
+	a, url := testkit.Serve(t, db.Migrations(), func(a *app.App) error { return setup(a, 30*time.Minute) })
+	return env{t, a, url}
 }
 
 func (e env) as(kind authn.Kind, id string) customerv1connect.CustomerServiceClient {

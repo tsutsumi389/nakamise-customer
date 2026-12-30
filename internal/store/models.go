@@ -6,6 +6,8 @@ package store
 
 import (
 	"time"
+
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 type Address struct {
@@ -21,4 +23,48 @@ type Address struct {
 	IsDefault      bool
 	CreatedAt      time.Time
 	UpdatedAt      time.Time
+}
+
+type Favorite struct {
+	Member      string
+	ProductID   string
+	PriceYen    int64
+	AddedAt     time.Time
+	RestockedAt pgtype.Timestamptz
+}
+
+type NoticeOptout struct {
+	Member string
+}
+
+type Product struct {
+	ID          string
+	ShopID      string
+	Revision    int64
+	Published   bool
+	Name        string
+	ImageUrl    string
+	MinPriceYen int64
+	MaxPriceYen int64
+}
+
+type Shop struct {
+	ShopID       string
+	Name         string
+	NameRevision int64
+	Active       bool
+	Revision     int64
+}
+
+type Sku struct {
+	ID        string
+	ProductID string
+	Active    bool
+}
+
+type Stock struct {
+	SkuID     string
+	Available int64
+	Revision  int64
+	SoldOutAt pgtype.Timestamptz
 }

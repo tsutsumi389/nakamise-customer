@@ -9,27 +9,18 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	customerv1 "github.com/tsutsumi389/nakamise-contracts/gen/go/nakamise/customer/v1"
-	"github.com/tsutsumi389/nakamise-service-kit/authn"
 	"github.com/tsutsumi389/nakamise-service-kit/postgres"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/tsutsumi389/nakamise-customer/internal/member"
 	"github.com/tsutsumi389/nakamise-customer/internal/store"
 )
 
-// Handler は CustomerService の実装。
+// Handler は CustomerService の、住所帳の部分の実装。
 type Handler struct{ DB *pgxpool.Pool }
 
-// member は、呼び出した会員のIDを返す。
-func member(ctx context.Context) (string, error) {
-	if err := authn.RequireKind(ctx, authn.KindMember); err != nil {
-		return "", err
-	}
-	p, _ := authn.FromContext(ctx)
-	return p.Subject, nil
-}
-
 func (h *Handler) ListAddresses(ctx context.Context, _ *connect.Request[customerv1.ListAddressesRequest]) (*connect.Response[customerv1.ListAddressesResponse], error) {
-	me, err := member(ctx)
+	me, err := member.ID(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -100,7 +91,7 @@ func (h *Handler) UpdateAddress(ctx context.Context, req *connect.Request[custom
 	if err != nil {
 		return nil, err
 	}
-	me, err := member(ctx)
+	me, err := member.ID(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -155,7 +146,7 @@ func (h *Handler) SetDefaultAddress(ctx context.Context, req *connect.Request[cu
 
 // change は、呼び出した会員の住所帳を占有して変える。
 func (h *Handler) change(ctx context.Context, fn func(q *store.Queries, me string) error) error {
-	me, err := member(ctx)
+	me, err := member.ID(ctx)
 	if err != nil {
 		return err
 	}
